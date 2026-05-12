@@ -1,7 +1,7 @@
 import { MongoClient } from 'mongodb'
 import { v4 as uuidv4 } from 'uuid'
 import { NextResponse } from 'next/server'
-import { TOPICS, buildProblems } from '@/lib/seed-data'
+import { TOPICS, buildProblems, buildLectures, buildMasterProblems, LECTURE_PLAN } from '@/lib/seed-data'
 import { dailyQuote } from '@/lib/quotes'
 
 let client, db, seeded = false
@@ -26,6 +26,13 @@ async function seedIfNeeded(db) {
   }
   if (await db.collection('profile').countDocuments() === 0) {
     await db.collection('profile').insertOne({ userId: 'default-user', name: 'Fajan', createdAt: new Date() })
+  }
+  if (await db.collection('topic_lectures').countDocuments() === 0) {
+    const lecs = buildLectures()
+    if (lecs.length) await db.collection('topic_lectures').insertMany(lecs)
+  }
+  if (await db.collection('master_problems').countDocuments() === 0) {
+    await db.collection('master_problems').insertMany(buildMasterProblems())
   }
   // Seed upcoming ABC contests (weekly Saturdays)
   if (await db.collection('contests').countDocuments() === 0) {
@@ -136,15 +143,22 @@ async function handleRoute(request, { params }) {
     if (route === '/topics' && method === 'GET') {
       const topics = await db.collection('topics').find({}).sort({ order: 1 }).toArray()
       const problems = await db.collection('problems').find({}).toArray()
+      const lecs = await db.collection('topic_lectures').find({}).toArray()
       const byTopic = {}
       for (const p of problems) {
-        const b = byTopic[p.topicSlug] = byTopic[p.topicSlug] || { total: 0, solved: 0, easy: 0, easyTotal: 0, med: 0, medTotal: 0, hard: 0, hardTotal: 0 }
+        const b = byTopic[p.topicSlug] = byTopic[p.topicSlug] || { total: 0, solved: 0, easy: 0, easyTotal: 0, med: 0, medTotal: 0, hard: 0, hardTotal: 0, lecTotal: 0, lecDone: 0, lecProbTotal: 0, lecProbDone: 0 }
         b.total++; if (p.solved) b.solved++
         if (p.difficulty === 'Easy') { b.easyTotal++; if (p.solved) b.easy++ }
         if (p.difficulty === 'Medium') { b.medTotal++; if (p.solved) b.med++ }
         if (p.difficulty === 'Hard') { b.hardTotal++; if (p.solved) b.hard++ }
       }
-      return cors(NextResponse.json(topics.map(({ _id, ...t }) => ({ ...t, stats: byTopic[t.slug] || { total: 0, solved: 0 } }))))
+      for (const l of lecs) {
+        const b = byTopic[l.topicSlug] = byTopic[l.topicSlug] || { total: 0, solved: 0, easy: 0, easyTotal: 0, med: 0, medTotal: 0, hard: 0, hardTotal: 0, lecTotal: 0, lecDone: 0, lecProbTotal: 0, lecProbDone: 0 }
+        b.lecTotal++; if (l.status === 'Completed') b.lecDone++
+        b.lecProbTotal += l.problems.length
+        b.lecProbDone += l.problems.filter(p => p.solved).length
+      }
+      return cors(NextResponse.json(topics.map(({ _id, ...t }) => ({ ...t, stats: byTopic[t.slug] || { total: 0, solved: 0, lecTotal: 0, lecDone: 0, lecProbTotal: 0, lecProbDone: 0 } }))))
     }
     const tm = route.match(/^\/topics\/([^/]+)$/)
     if (tm && method === 'GET') {
@@ -152,8 +166,76 @@ async function handleRoute(request, { params }) {
       if (!topic) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
       const problems = await db.collection('problems').find({ topicSlug: tm[1] }).sort({ order: 1 }).toArray()
       const lecture = await db.collection('lectures').findOne({ topicSlug: tm[1], userId: USER_ID }) || { status: 'Not Started', notes: '', watchMinutes: 0, confidence: 0, content: '' }
+      const topicLectures = await db.collection('topic_lectures').find({ topicSlug: tm[1] }).sort({ order: 1 }).toArray()
       const { _id, ...rest } = topic
-      return cors(NextResponse.json({ topic: rest, problems: problems.map(({ _id, ...p }) => p), lecture: { ...lecture, _id: undefined } }))
+      return cors(NextResponse.json({ topic: rest, problems: problems.map(({ _id, ...p }) => p), lecture: { ...lecture, _id: undefined }, lectures: topicLectures.map(({ _id, ...l }) => l) }))
+    }
+
+    // Topic Lecture: mark done with daily limit
+    const tlmDone = route.match(/^\/topic-lectures\/([^/]+)\/done$/)
+    if (tlmDone && method === 'POST') {
+      const id = tlmDone[1]
+      const lec = await db.collection('topic_lectures').findOne({ id })
+      if (!lec) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
+      if (lec.status === 'Completed') return cors(NextResponse.json({ ok: true, already: true }))
+      const start = new Date(); start.setHours(0, 0, 0, 0)
+      const doneToday = await db.collection('topic_lectures').countDocuments({ status: 'Completed', completedAt: { $gte: start } })
+      if (doneToday >= 2) return cors(NextResponse.json({ error: 'Only watching lectures will not help — start solving problems! (max 2 lectures per day)' }, { status: 429 }))
+      await db.collection('topic_lectures').updateOne({ id }, { $set: { status: 'Completed', completedAt: new Date() } })
+      await logActivity(db, { lecturesDelta: 1, studyMinutes: 30 })
+      return cors(NextResponse.json({ ok: true }))
+    }
+    // Toggle lecture problem solved
+    const tlmProb = route.match(/^\/topic-lectures\/([^/]+)\/problem\/(\d+)$/)
+    if (tlmProb && method === 'POST') {
+      const id = tlmProb[1]; const n = parseInt(tlmProb[2])
+      const lec = await db.collection('topic_lectures').findOne({ id })
+      if (!lec) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
+      const idx = lec.problems.findIndex(p => p.n === n)
+      if (idx < 0) return cors(NextResponse.json({ error: 'bad n' }, { status: 400 }))
+      const nowSolved = !lec.problems[idx].solved
+      lec.problems[idx].solved = nowSolved
+      lec.problems[idx].solvedAt = nowSolved ? new Date() : null
+      await db.collection('topic_lectures').updateOne({ id }, { $set: { problems: lec.problems } })
+      if (nowSolved) await logActivity(db, { problemsDelta: 1, studyMinutes: 5 })
+      return cors(NextResponse.json({ ok: true, solved: nowSolved }))
+    }
+
+    // Master Key
+    if (route === '/master-key' && method === 'GET') {
+      const problems = await db.collection('problems').find({}).toArray()
+      const lecs = await db.collection('topic_lectures').find({}).toArray()
+      const allCfSolved = problems.length > 0 && problems.every(p => p.solved)
+      const allLecProbsSolved = lecs.every(l => l.problems.every(p => p.solved))
+      const allLecsDone = lecs.every(l => l.status === 'Completed')
+      const unlocked = allCfSolved && allLecProbsSolved && allLecsDone
+      const mp = await db.collection('master_problems').find({}).sort({ order: 1 }).toArray()
+      const solved = mp.filter(p => p.solved).length
+      // progress for the lock
+      const cfDone = problems.filter(p => p.solved).length
+      const lecProbDone = lecs.reduce((s, l) => s + l.problems.filter(p => p.solved).length, 0)
+      const lecProbTotal = lecs.reduce((s, l) => s + l.problems.length, 0)
+      const lecDone = lecs.filter(l => l.status === 'Completed').length
+      return cors(NextResponse.json({
+        unlocked, problems: mp.map(({ _id, ...p }) => p), solved, total: mp.length,
+        unlockProgress: {
+          cf: { done: cfDone, total: problems.length },
+          lecProbs: { done: lecProbDone, total: lecProbTotal },
+          lectures: { done: lecDone, total: lecs.length },
+        }
+      }))
+    }
+    const mkpm = route.match(/^\/master-key\/problems\/([^/]+)$/)
+    if (mkpm && method === 'PATCH') {
+      const id = mkpm[1]; const b = await request.json()
+      const existing = await db.collection('master_problems').findOne({ id })
+      if (!existing) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
+      const upd = { $set: {} }
+      for (const k of ['solved', 'bookmarked', 'notes', 'timeTaken']) if (k in b) upd.$set[k] = b[k]
+      if ('solved' in b && b.solved && !existing.solved) { upd.$set.solvedAt = new Date(); await logActivity(db, { problemsDelta: 1, studyMinutes: b.timeTaken || 0 }) }
+      await db.collection('master_problems').updateOne({ id }, upd)
+      const u = await db.collection('master_problems').findOne({ id })
+      return cors(NextResponse.json({ ...u, _id: undefined }))
     }
 
     // Problems
@@ -192,7 +274,13 @@ async function handleRoute(request, { params }) {
     // Dashboard
     if (route === '/dashboard' && method === 'GET') {
       const problems = await db.collection('problems').find({}).toArray()
-      const total = problems.length, solved = problems.filter(p => p.solved).length
+      const lecs = await db.collection('topic_lectures').find({}).toArray()
+      const lecProbDone = lecs.reduce((s, l) => s + l.problems.filter(p => p.solved).length, 0)
+      const lecProbTotal = lecs.reduce((s, l) => s + l.problems.length, 0)
+      const mps = await db.collection('master_problems').find({}).toArray()
+      const mpDone = mps.filter(p => p.solved).length
+      const total = problems.length + lecProbTotal + mps.length
+      const solved = problems.filter(p => p.solved).length + lecProbDone + mpDone
       const topics = await db.collection('topics').find({}).sort({ order: 1 }).toArray()
       const acts = await db.collection('activity').find({ userId: USER_ID }).toArray()
       const today = acts.find(a => a.date === todayKey()) || {}

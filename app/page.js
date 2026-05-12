@@ -40,6 +40,7 @@ const Sidebar = ({ view, setView }) => {
     { id: 'analytics', label: 'Analytics', icon: BarChart3 },
     { id: 'notes', label: 'Notes', icon: NotebookPen },
     { id: 'achievements', label: 'Achievements', icon: Crown },
+    { id: 'master', label: 'Master Key', icon: Sparkles },
     { id: 'settings', label: 'Settings', icon: Settings },
   ]
   return (
@@ -218,6 +219,32 @@ const ProblemRow = ({ p, onUpdate }) => {
   )
 }
 
+// ---------------- Lecture Card ----------------
+const LectureCard = ({ l, onRefresh }) => {
+  const [open, setOpen] = useState(false)
+  const markDone = async () => { try { const r = await fetch(`/api/topic-lectures/${l.id}/done`, { method: 'POST' }); const data = await r.json(); if (!r.ok) return toast.error(data.error || 'Failed', { duration: 5000 }); toast.success(`${l.title} marked complete`); onRefresh() } catch (e) { toast.error(e.message) } }
+  const toggleProblem = async (n) => { try { await api(`/topic-lectures/${l.id}/problem/${n}`, { method: 'POST' }); onRefresh() } catch (e) { toast.error(e.message) } }
+  const solved = l.problems.filter(p => p.solved).length
+  const pct = l.problems.length ? Math.round((solved / l.problems.length) * 100) : 0
+  const done = l.status === 'Completed'
+  return (
+    <Card className={done ? '!border-violet-500/40 bg-violet-500/[0.04]' : ''}>
+      <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center gap-2"><BookOpen size={14} className={done ? 'text-violet-300' : 'text-slate-400'} /><span className="font-semibold text-sm">{l.title}</span>{done && <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300">Completed</span>}</div>
+        <div className="flex items-center gap-2"><span className="text-[10px] text-slate-500 font-mono">{solved}/{l.problems.length} probs</span>{!done && <Btn primary onClick={markDone} className="!py-1">Mark Done</Btn>}<button onClick={() => setOpen(o => !o)} className="text-[10px] uppercase tracking-wider text-slate-500 hover:text-slate-200 px-2">{open ? 'Hide' : 'Show'}</button></div>
+      </div>
+      <ProgressBar pct={pct} color={done ? 'from-violet-400 to-fuchsia-400' : 'from-sky-500 to-cyan-400'} />
+      {open && (
+        <div className="mt-3 grid grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
+          {l.problems.map(p => (
+            <button key={p.n} onClick={() => toggleProblem(p.n)} className={`px-2.5 py-2 rounded-md text-xs font-mono border transition ${p.solved ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300' : 'border-white/10 text-slate-400 hover:border-sky-500/40 hover:text-sky-300'}`}>{p.solved && <CheckCircle2 size={10} className="inline mr-1\" />}Q{p.n}</button>
+          ))}
+        </div>
+      )}
+    </Card>
+  )
+}
+
 // ---------------- Topic Page ----------------
 const TopicPage = ({ slug, back }) => {
   const [data, setData] = useState(null); const [filter, setFilter] = useState('all')
@@ -228,6 +255,7 @@ const TopicPage = ({ slug, back }) => {
   const easy = problems.filter(p => p.difficulty === 'Easy'); const med = problems.filter(p => p.difficulty === 'Medium'); const hard = problems.filter(p => p.difficulty === 'Hard')
   const filtered = filter === 'all' ? problems : filter === 'bookmarked' ? problems.filter(p => p.bookmarked) : filter === 'unsolved' ? problems.filter(p => !p.solved) : problems.filter(p => p.solved)
   const onUpdate = u => setData(d => ({ ...d, problems: d.problems.map(p => p.id === u.id ? u : p) }))
+  const refreshLecs = () => api(`/topics/${slug}`).then(setData)
   const saveLecture = async patch => { try { const u = await api(`/lectures/${slug}`, { method: 'PUT', body: JSON.stringify({ ...lecture, ...patch }) }); setData(d => ({ ...d, lecture: u })); toast.success('Lecture updated') } catch (e) { toast.error(e.message) } }
   return (
     <div className="p-8 space-y-6 max-w-[1400px] mx-auto">
@@ -240,7 +268,10 @@ const TopicPage = ({ slug, back }) => {
         <Card><div className="text-[10px] uppercase tracking-wider text-slate-500">Confidence</div><div className="flex gap-1 mt-1">{[1,2,3,4,5].map(n => <button key={n} onClick={() => saveLecture({ confidence: n })} className={`w-7 h-7 rounded-md text-xs font-mono ${(lecture.confidence||0)>=n?'bg-violet-500 text-white':'bg-white/5 text-slate-600 hover:bg-white/10'}`}>{n}</button>)}</div><div className="text-[10px] text-slate-500 mt-2">Self-rated</div></Card>
       </div>
       <Card>
-        <div className="flex justify-between mb-3"><div className="flex items-center gap-2"><BookOpen size={16} className="text-sky-400" /><span className="text-sm font-semibold">Lecture & Notes</span></div><div className="flex gap-1">{['Not Started','In Progress','Completed','Revised'].map(s => <button key={s} onClick={() => saveLecture({ status: s })} className={`px-2.5 py-1 rounded text-[10px] uppercase tracking-wider ${(lecture.status||'Not Started')===s?'bg-sky-500/20 text-sky-300 border border-sky-500/30':'text-slate-500 hover:text-slate-300'}`}>{s}</button>)}</div></div>
+        <div className="flex justify-between mb-3"><div className="flex items-center gap-2"><BookOpen size={16} className="text-violet-400" /><span className="text-sm font-semibold">Lectures · {data.lectures?.length || 0}</span></div><span className="text-[10px] uppercase tracking-wider text-slate-500">Max 2 lectures/day</span></div>
+        <div className="space-y-2">{(data.lectures || []).map(l => <LectureCard key={l.id} l={l} onRefresh={refreshLecs} />)}{(!data.lectures || data.lectures.length === 0) && <div className="text-xs text-slate-600 py-4 text-center">No lectures for this topic.</div>}</div>
+      </Card>
+      <Card><div className="flex justify-between mb-3"><div className="flex items-center gap-2"><BookOpen size={16} className="text-sky-400" /><span className="text-sm font-semibold">Topic Notes & Status</span></div><div className="flex gap-1">{['Not Started','In Progress','Completed','Revised'].map(s => <button key={s} onClick={() => saveLecture({ status: s })} className={`px-2.5 py-1 rounded text-[10px] uppercase tracking-wider ${(lecture.status||'Not Started')===s?'bg-sky-500/20 text-sky-300 border border-sky-500/30':'text-slate-500 hover:text-slate-300'}`}>{s}</button>)}</div></div>
         <TextArea value={lecture.notes || ''} onChange={e => setData(d => ({ ...d, lecture: { ...d.lecture, notes: e.target.value } }))} onBlur={e => saveLecture({ notes: e.target.value })} rows={4} placeholder="Key concepts, tricks, mistakes, summary…" className="font-mono" />
         <div className="flex items-center gap-2 mt-2"><span className="text-[10px] uppercase tracking-wider text-slate-500">Watch time:</span><Input type="number" value={lecture.watchMinutes || 0} onChange={e => setData(d => ({ ...d, lecture: { ...d.lecture, watchMinutes: parseInt(e.target.value) || 0 } }))} onBlur={e => saveLecture({ watchMinutes: parseInt(e.target.value) || 0 })} className="w-20 font-mono" /><span className="text-xs text-slate-500">min</span></div>
       </Card>
@@ -423,6 +454,52 @@ const SettingsPage = () => {
   )
 }
 
+// ---------------- Master Key ----------------
+const MasterKey = () => {
+  const [d, setD] = useState(null)
+  const refresh = () => api('/master-key').then(setD).catch(e => toast.error(e.message))
+  useEffect(() => { refresh() }, [])
+  const toggle = async (p) => { try { await api(`/master-key/problems/${p.id}`, { method: 'PATCH', body: JSON.stringify({ solved: !p.solved }) }); refresh() } catch (e) { toast.error(e.message) } }
+  if (!d) return <div className="p-8 text-slate-500">Loading…</div>
+  if (!d.unlocked) {
+    const up = d.unlockProgress
+    return (
+      <div className="p-8 space-y-6 max-w-[1000px] mx-auto">
+        <div><div className="text-xs uppercase tracking-[0.2em] text-slate-500 mb-1">Master Key</div><h1 className="text-4xl font-bold tracking-tight">The <span className="gradient-text">final boss</span></h1><p className="text-slate-500 mt-1 text-sm">100 mixed-difficulty problems unlocked when every topic is mastered.</p></div>
+        <Card className="text-center py-12">
+          <div className="w-20 h-20 rounded-3xl bg-gradient-to-br from-slate-700 to-slate-900 mx-auto flex items-center justify-center mb-4"><Lock size={32} className="text-slate-500" /></div>
+          <h2 className="text-xl font-semibold mb-2">Locked</h2>
+          <p className="text-sm text-slate-500 mb-6">Complete every CF problem, lecture problem, and lecture across all topics to unlock.</p>
+          <div className="max-w-md mx-auto space-y-3">
+            <div><div className="flex justify-between text-xs mb-1"><span className="text-slate-400">Codeforces problems</span><span className="font-mono text-slate-300">{up.cf.done}/{up.cf.total}</span></div><ProgressBar pct={up.cf.total ? (up.cf.done / up.cf.total) * 100 : 0} color="from-sky-500 to-cyan-400" /></div>
+            <div><div className="flex justify-between text-xs mb-1"><span className="text-slate-400">Lecture problems</span><span className="font-mono text-slate-300">{up.lecProbs.done}/{up.lecProbs.total}</span></div><ProgressBar pct={up.lecProbs.total ? (up.lecProbs.done / up.lecProbs.total) * 100 : 0} color="from-violet-500 to-fuchsia-400" /></div>
+            <div><div className="flex justify-between text-xs mb-1"><span className="text-slate-400">Lectures completed</span><span className="font-mono text-slate-300">{up.lectures.done}/{up.lectures.total}</span></div><ProgressBar pct={up.lectures.total ? (up.lectures.done / up.lectures.total) * 100 : 0} color="from-emerald-500 to-teal-400" /></div>
+          </div>
+        </Card>
+      </div>
+    )
+  }
+  const easy = d.problems.filter(p => p.difficulty === 'Easy')
+  const med = d.problems.filter(p => p.difficulty === 'Medium')
+  const hard = d.problems.filter(p => p.difficulty === 'Hard')
+  const Row = ({ p }) => (
+    <div className={`flex items-center gap-3 p-2.5 rounded-lg glass ${p.solved ? 'border-emerald-500/30 bg-emerald-500/[0.03]' : ''}`}>
+      <button onClick={() => toggle(p)} className={`w-6 h-6 rounded-md flex items-center justify-center border ${p.solved ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-white/10 hover:border-emerald-400'}`}>{p.solved && <CheckCircle2 size={14} />}</button>
+      <div className="flex-1 min-w-0"><div className={`text-sm ${p.solved ? 'text-slate-400 line-through' : 'text-slate-100'}`}>{p.name}</div><div className="text-[10px] text-slate-500 font-mono flex gap-2">CF {p.contest}{p.letter} <DiffPill d={p.difficulty} /> ★ {p.rating}</div></div>
+      <a href={p.url} target="_blank" rel="noreferrer" className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-[10px]"><Globe size={11} /> Solve <ExternalLink size={9} /></a>
+    </div>
+  )
+  return (
+    <div className="p-8 space-y-6 max-w-[1400px] mx-auto">
+      <div className="flex items-end justify-between"><div><div className="text-xs uppercase tracking-[0.2em] text-amber-400 mb-1 flex items-center gap-2"><Crown size={14} /> Master Key — Unlocked</div><h1 className="text-4xl font-bold tracking-tight">The <span className="gradient-text">final 100</span></h1><p className="text-slate-500 mt-1 text-sm">Mixed-difficulty revision across every topic you've mastered.</p></div><div className="text-right"><div className="text-5xl font-bold gradient-text font-mono">{d.solved}/{d.total}</div><div className="text-[10px] uppercase tracking-wider text-slate-500">conquered</div></div></div>
+      <Card><ProgressBar pct={d.total ? (d.solved / d.total) * 100 : 0} color="from-amber-400 to-yellow-300" /></Card>
+      <Card><div className="flex items-center gap-2 mb-3"><span className="text-emerald-400 text-sm font-semibold">Easy</span><span className="text-[10px] text-slate-500 font-mono">{easy.filter(p=>p.solved).length}/{easy.length}</span></div><div className="space-y-2">{easy.map(p => <Row key={p.id} p={p} />)}</div></Card>
+      <Card><div className="flex items-center gap-2 mb-3"><span className="text-amber-400 text-sm font-semibold">Medium</span><span className="text-[10px] text-slate-500 font-mono">{med.filter(p=>p.solved).length}/{med.length}</span></div><div className="space-y-2">{med.map(p => <Row key={p.id} p={p} />)}</div></Card>
+      <Card><div className="flex items-center gap-2 mb-3"><span className="text-rose-400 text-sm font-semibold">Hard</span><span className="text-[10px] text-slate-500 font-mono">{hard.filter(p=>p.solved).length}/{hard.length}</span></div><div className="space-y-2">{hard.map(p => <Row key={p.id} p={p} />)}</div></Card>
+    </div>
+  )
+}
+
 // ---------------- App Shell ----------------
 function App() {
   const [view, setView] = useState('dashboard')
@@ -441,6 +518,7 @@ function App() {
         {view === 'analytics' && <Analytics />}
         {view === 'notes' && <Notes />}
         {view === 'achievements' && <Achievements />}
+        {view === 'master' && <MasterKey />}
         {view === 'settings' && <SettingsPage />}
         {view === 'topic' && topicSlug && <TopicPage slug={topicSlug} back={() => setV('dsa')} />}
       </main>
