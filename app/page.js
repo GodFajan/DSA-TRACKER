@@ -13,7 +13,14 @@ import {
 const ICONS = { Sigma, ArrowRightLeft, Combine, Puzzle, Type, Hash, Repeat, ArrowUpDown, MoveHorizontal, Binary, Search, KeyRound, Link: LinkIcon, Layers, AlignJustify, GitBranch, Boxes, Flame, Zap, Target, Trophy, Sword, Swords, Crown, RotateCcw, CheckCircle2 }
 const TIER = { bronze: 'from-amber-700 to-orange-600', silver: 'from-slate-400 to-slate-300', gold: 'from-yellow-400 to-amber-500' }
 
-const api = async (p, o = {}) => { const r = await fetch(`/api${p}`, { headers: { 'Content-Type': 'application/json' }, ...o }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'request failed'); return r.json() }
+const api = async (p, o = {}) => {
+  const r = await fetch(`/api${p}`, { headers: { 'Content-Type': 'application/json' }, ...o });
+  if (!r.ok) {
+    if (r.status === 401) window.dispatchEvent(new Event('auth_error'));
+    throw new Error((await r.json().catch(() => ({}))).error || 'request failed');
+  }
+  return r.json();
+}
 
 const Card = ({ className = '', children, ...rest }) => <div className={`glass glass-hover rounded-2xl p-5 transition-all duration-300 ${className}`} {...rest}>{children}</div>
 const Stat = ({ icon: Icon, label, value, sub, accent = 'text-sky-400' }) => (
@@ -57,7 +64,9 @@ const Sidebar = ({ view, setView }) => {
           </button>
         )
       })}
-      <div className="mt-auto pt-4 border-t border-white/5"><div className="px-3 py-2 text-[10px] text-slate-600 font-mono">Stay consistent.<br/>Compound daily.</div></div>
+      <div className="mt-auto pt-4 border-t border-white/5">
+        <button onClick={async () => { await api('/auth/logout', {method: 'POST'}); window.dispatchEvent(new Event('auth_error')) }} className="flex items-center gap-3 px-3 py-2.5 w-full text-left text-sm font-medium text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-lg transition-all"><Lock size={16}/> Logout</button>
+      </div>
     </aside>
   )
 }
@@ -469,7 +478,7 @@ const MasterKey = () => {
         <Card className="text-center py-12">
           <div className="w-20 h-20 rounded-3xl bg-gradient-to-br from-slate-700 to-slate-900 mx-auto flex items-center justify-center mb-4"><Lock size={32} className="text-slate-500" /></div>
           <h2 className="text-xl font-semibold mb-2">Locked</h2>
-          <p className="text-sm text-slate-500 mb-6">Complete every CF problem, lecture problem, and lecture across all topics to unlock.</p>
+          <p className="text-sm text-slate-500 mb-6">Complete every lecture problem and lecture across all topics to unlock.</p>
           <div className="max-w-md mx-auto space-y-3">
             <div><div className="flex justify-between text-xs mb-1"><span className="text-slate-400">Codeforces problems</span><span className="font-mono text-slate-300">{up.cf.done}/{up.cf.total}</span></div><ProgressBar pct={up.cf.total ? (up.cf.done / up.cf.total) * 100 : 0} color="from-sky-500 to-cyan-400" /></div>
             <div><div className="flex justify-between text-xs mb-1"><span className="text-slate-400">Lecture problems</span><span className="font-mono text-slate-300">{up.lecProbs.done}/{up.lecProbs.total}</span></div><ProgressBar pct={up.lecProbs.total ? (up.lecProbs.done / up.lecProbs.total) * 100 : 0} color="from-violet-500 to-fuchsia-400" /></div>
@@ -500,12 +509,62 @@ const MasterKey = () => {
   )
 }
 
+
+// ---------------- Auth ----------------
+const AuthScreen = ({ onLogin }) => {
+  const [mode, setMode] = useState('login')
+  const [user, setUser] = useState('')
+  const [pass, setPass] = useState('')
+  const [loading, setLoading] = useState(false)
+  const submit = async (e) => {
+    e.preventDefault()
+    setLoading(true)
+    try {
+      await api(mode === 'login' ? '/auth/login' : '/auth/register', { method: 'POST', body: JSON.stringify({ username: user, password: pass }) })
+      toast.success(mode === 'login' ? 'Logged in' : 'Registered')
+      onLogin()
+    } catch (err) {
+      toast.error(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+  return (
+    <div className="min-h-screen grid-bg flex items-center justify-center p-4">
+      <Card className="w-full max-w-md !p-8">
+        <div className="flex items-center gap-3 mb-6">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-sky-500 to-purple-600 flex items-center justify-center glow"><Zap size={24} className="text-white" /></div>
+          <div><h1 className="text-2xl font-bold tracking-tight">DSA OS</h1><p className="text-slate-500 text-sm">Compound daily.</p></div>
+        </div>
+        <form onSubmit={submit} className="space-y-4">
+          <div><label className="text-[10px] uppercase tracking-wider text-slate-500 block mb-1">Username</label><Input required value={user} onChange={e=>setUser(e.target.value)} /></div>
+          <div><label className="text-[10px] uppercase tracking-wider text-slate-500 block mb-1">Password</label><Input required type="password" value={pass} onChange={e=>setPass(e.target.value)} /></div>
+          <Btn primary className="w-full py-2.5 text-sm mt-2" disabled={loading}>{loading ? 'Wait...' : (mode === 'login' ? 'Sign In' : 'Create Account')}</Btn>
+        </form>
+        <div className="mt-6 text-center text-sm text-slate-500">
+          {mode === 'login' ? 'New here? ' : 'Have an account? '}
+          <button onClick={() => setMode(mode === 'login' ? 'register' : 'login')} className="text-sky-400 hover:underline">{mode === 'login' ? 'Create an account' : 'Sign in'}</button>
+        </div>
+      </Card>
+    </div>
+  )
+}
+
 // ---------------- App Shell ----------------
 function App() {
   const [view, setView] = useState('dashboard')
   const [topicSlug, setTopicSlug] = useState(null)
+  const [auth, setAuth] = useState('loading')
   const goTopic = (slug) => { setTopicSlug(slug); setView('topic') }
   const setV = (v) => { setView(v); setTopicSlug(null) }
+  useEffect(() => {
+    const handleAuth = () => setAuth('auth')
+    window.addEventListener('auth_error', handleAuth)
+    api('/profile').then(() => setAuth('app')).catch(() => setAuth('auth'))
+    return () => window.removeEventListener('auth_error', handleAuth)
+  }, [])
+  if (auth === 'loading') return <div className="min-h-screen grid-bg flex items-center justify-center"><div className="w-8 h-8 rounded-full border-2 border-sky-500 border-t-transparent animate-spin"/></div>
+  if (auth === 'auth') return <AuthScreen onLogin={() => setAuth('app')} />
   return (
     <div className="flex grid-bg min-h-screen">
       <Sidebar view={view} setView={setV} />

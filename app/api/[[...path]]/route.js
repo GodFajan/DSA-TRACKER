@@ -1,6 +1,7 @@
 import { MongoClient } from 'mongodb'
 import { v4 as uuidv4 } from 'uuid'
 import { NextResponse } from 'next/server'
+import { cookies } from 'next/headers'
 import { TOPICS, buildProblems, buildLectures, buildMasterProblems, LECTURE_PLAN } from '@/lib/seed-data'
 import { dailyQuote } from '@/lib/quotes'
 
@@ -30,6 +31,12 @@ async function seedIfNeeded(db) {
   if (await db.collection('topic_lectures').countDocuments() === 0) {
     const lecs = buildLectures()
     if (lecs.length) await db.collection('topic_lectures').insertMany(lecs)
+  } else {
+    const oopsLecs = await db.collection('topic_lectures').countDocuments({ topicSlug: 'oops' })
+    if (oopsLecs === 0) {
+      const lecs = buildLectures().filter(l => l.topicSlug === 'oops')
+      if (lecs.length) await db.collection('topic_lectures').insertMany(lecs)
+    }
   }
   if (await db.collection('master_problems').countDocuments() === 0) {
     await db.collection('master_problems').insertMany(buildMasterProblems())
@@ -57,23 +64,23 @@ function cors(r) {
 }
 export async function OPTIONS() { return cors(new NextResponse(null, { status: 200 })) }
 
-const USER_ID = 'default-user'
+const hashPassword = p => require('crypto').createHash('sha256').update(p).digest('hex');
 const todayKey = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
 const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 
-async function logActivity(db, { problemsDelta = 0, studyMinutes = 0, lecturesDelta = 0, backendMinutes = 0, backendLecturesDelta = 0 } = {}) {
+async function logActivity(db, userId, { problemsDelta = 0, studyMinutes = 0, lecturesDelta = 0, backendMinutes = 0, backendLecturesDelta = 0 } = {}) {
   const key = todayKey()
   await db.collection('activity').updateOne(
-    { userId: USER_ID, date: key },
-    { $inc: { problemsSolved: problemsDelta, studyMinutes, lecturesCompleted: lecturesDelta, backendMinutes, backendLecturesCompleted: backendLecturesDelta }, $setOnInsert: { userId: USER_ID, date: key, createdAt: new Date() }, $set: { updatedAt: new Date() } },
+    { userId: userId, date: key },
+    { $inc: { problemsSolved: problemsDelta, studyMinutes, lecturesCompleted: lecturesDelta, backendMinutes, backendLecturesCompleted: backendLecturesDelta }, $setOnInsert: { userId: userId, date: key, createdAt: new Date() }, $set: { updatedAt: new Date() } },
     { upsert: true }
   )
 }
 const parseDate = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d) }
 const diffDays = (a, b) => Math.round((parseDate(a) - parseDate(b)) / 86400000)
 
-async function computeStreaks(db) {
-  const acts = await db.collection('activity').find({ userId: USER_ID }).sort({ date: -1 }).toArray()
+async function computeStreaks(db, userId) {
+  const acts = await db.collection('activity').find({ userId: userId }).sort({ date: -1 }).toArray()
   const set = new Set(acts.filter(a => (a.problemsSolved || 0) > 0 || (a.studyMinutes || 0) >= 20 || (a.lecturesCompleted || 0) > 0 || (a.backendMinutes || 0) >= 20).map(a => a.date))
   let current = 0
   const today = todayKey()
@@ -88,16 +95,16 @@ async function computeStreaks(db) {
   return { current, longest }
 }
 
-async function computeAchievements(db) {
+async function computeAchievements(db, userId) {
   const problems = await db.collection('problems').find({}).toArray()
   const solved = problems.filter(p => p.solved)
-  const lectures = await db.collection('lectures').find({ userId: USER_ID }).toArray()
+  const lectures = await db.collection('lectures').find({ userId: userId }).toArray()
   const lecturesDone = lectures.filter(l => l.status === 'Completed').length
-  const contests = await db.collection('contests').find({ userId: USER_ID }).toArray()
+  const contests = await db.collection('contests').find({ userId: userId }).toArray()
   const participated = contests.filter(c => c.participated).length
-  const revs = await db.collection('revisions').find({ userId: USER_ID, status: 'completed' }).toArray()
-  const streaks = await computeStreaks(db)
-  const backendLectures = await db.collection('backend_lectures').find({ userId: USER_ID }).toArray()
+  const revs = await db.collection('revisions').find({ userId: userId, status: 'completed' }).toArray()
+  const streaks = await computeStreaks(db, userId)
+  const backendLectures = await db.collection('backend_lectures').find({ userId: userId }).toArray()
   const backendDone = backendLectures.filter(l => l.status === 'Completed').length
   const topicsCompleted = TOPICS.filter(t => { const tp = problems.filter(p => p.topicSlug === t.slug); return tp.length > 0 && tp.every(p => p.solved) }).length
 
@@ -121,18 +128,61 @@ async function handleRoute(request, { params }) {
   const { path = [] } = params
   const route = `/${path.join('/')}`
   const method = request.method
+  const cookieStore = cookies()
+  const userId = cookieStore.get('session_token')?.value
+  if (!userId && route !== '/auth/login' && route !== '/auth/register' && route !== '/' && method !== 'OPTIONS') return cors(NextResponse.json({ error: 'Unauthorized' }, { status: 401 }))
   try {
     const db = await connectToMongo()
     if (route === '/' && method === 'GET') return cors(NextResponse.json({ message: 'DSA Tracker API' }))
 
+    // Auth
+    if (route === '/auth/register' && method === 'POST') {
+      const { username, password } = await request.json()
+      if (!username || !password) return cors(NextResponse.json({ error: 'Username and password required' }, { status: 400 }))
+      const existing = await db.collection('users').findOne({ username })
+      if (existing) return cors(NextResponse.json({ error: 'Username taken' }, { status: 400 }))
+      const id = uuidv4()
+      await db.collection('users').insertOne({ id, username, password: hashPassword(password), createdAt: new Date() })
+      await db.collection('profile').insertOne({ userId: id, name: username, createdAt: new Date() })
+      
+      const clist = []
+      const base = new Date()
+      const dayOfWeek = base.getDay()
+      const daysToSat = (6 - dayOfWeek + 7) % 7 || 7
+      let abcNum = 410
+      for (let i = 0; i < 6; i++) {
+        const d = new Date(base); d.setDate(base.getDate() + daysToSat + i * 7); d.setHours(17, 30, 0, 0)
+        clist.push({ id: uuidv4(), userId: id, name: `AtCoder Beginner Contest ${abcNum + i}`, shortName: `ABC ${abcNum + i}`, date: d, url: `https://atcoder.jp/contests/abc${abcNum + i}`, participated: false, rank: null, solvedCount: 0, totalProblems: 7, penalty: 0, notes: '', upsolved: 0, createdAt: new Date() })
+      }
+      await db.collection('contests').insertMany(clist)
+
+      const res = cors(NextResponse.json({ ok: true, userId: id }))
+      res.cookies.set('session_token', id, { httpOnly: true, path: '/' })
+      return res
+    }
+    if (route === '/auth/login' && method === 'POST') {
+      const { username, password } = await request.json()
+      const user = await db.collection('users').findOne({ username, password: hashPassword(password) })
+      if (!user) return cors(NextResponse.json({ error: 'Invalid credentials' }, { status: 401 }))
+      const res = cors(NextResponse.json({ ok: true, userId: user.id }))
+      res.cookies.set('session_token', user.id, { httpOnly: true, path: '/' })
+      return res
+    }
+    if (route === '/auth/logout' && method === 'POST') {
+      const res = cors(NextResponse.json({ ok: true }))
+      res.cookies.set('session_token', '', { maxAge: 0, path: '/' })
+      return res
+    }
+
+
     // Profile
     if (route === '/profile' && method === 'GET') {
-      const p = await db.collection('profile').findOne({ userId: USER_ID }) || { name: 'Fajan' }
+      const p = await db.collection('profile').findOne({ userId: userId }) || { name: 'Fajan' }
       return cors(NextResponse.json({ name: p.name }))
     }
     if (route === '/profile' && method === 'PUT') {
       const body = await request.json()
-      await db.collection('profile').updateOne({ userId: USER_ID }, { $set: { name: body.name } }, { upsert: true })
+      await db.collection('profile').updateOne({ userId: userId }, { $set: { name: body.name } }, { upsert: true })
       return cors(NextResponse.json({ name: body.name }))
     }
 
@@ -165,7 +215,7 @@ async function handleRoute(request, { params }) {
       const topic = await db.collection('topics').findOne({ slug: tm[1] })
       if (!topic) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
       const problems = await db.collection('problems').find({ topicSlug: tm[1] }).sort({ order: 1 }).toArray()
-      const lecture = await db.collection('lectures').findOne({ topicSlug: tm[1], userId: USER_ID }) || { status: 'Not Started', notes: '', watchMinutes: 0, confidence: 0, content: '' }
+      const lecture = await db.collection('lectures').findOne({ topicSlug: tm[1], userId: userId }) || { status: 'Not Started', notes: '', watchMinutes: 0, confidence: 0, content: '' }
       const topicLectures = await db.collection('topic_lectures').find({ topicSlug: tm[1] }).sort({ order: 1 }).toArray()
       const { _id, ...rest } = topic
       return cors(NextResponse.json({ topic: rest, problems: problems.map(({ _id, ...p }) => p), lecture: { ...lecture, _id: undefined }, lectures: topicLectures.map(({ _id, ...l }) => l) }))
@@ -182,7 +232,7 @@ async function handleRoute(request, { params }) {
       const doneToday = await db.collection('topic_lectures').countDocuments({ status: 'Completed', completedAt: { $gte: start } })
       if (doneToday >= 2) return cors(NextResponse.json({ error: 'Only watching lectures will not help — start solving problems! (max 2 lectures per day)' }, { status: 429 }))
       await db.collection('topic_lectures').updateOne({ id }, { $set: { status: 'Completed', completedAt: new Date() } })
-      await logActivity(db, { lecturesDelta: 1, studyMinutes: 30 })
+      await logActivity(db, userId, { lecturesDelta: 1, studyMinutes: 30 })
       return cors(NextResponse.json({ ok: true }))
     }
     // Toggle lecture problem solved
@@ -197,7 +247,7 @@ async function handleRoute(request, { params }) {
       lec.problems[idx].solved = nowSolved
       lec.problems[idx].solvedAt = nowSolved ? new Date() : null
       await db.collection('topic_lectures').updateOne({ id }, { $set: { problems: lec.problems } })
-      if (nowSolved) await logActivity(db, { problemsDelta: 1, studyMinutes: 5 })
+      if (nowSolved) await logActivity(db, userId, { problemsDelta: 1, studyMinutes: 5 })
       return cors(NextResponse.json({ ok: true, solved: nowSolved }))
     }
 
@@ -206,9 +256,9 @@ async function handleRoute(request, { params }) {
       const problems = await db.collection('problems').find({}).toArray()
       const lecs = await db.collection('topic_lectures').find({}).toArray()
       const allCfSolved = problems.length > 0 && problems.every(p => p.solved)
-      const allLecProbsSolved = lecs.every(l => l.problems.every(p => p.solved))
-      const allLecsDone = lecs.every(l => l.status === 'Completed')
-      const unlocked = allCfSolved && allLecProbsSolved && allLecsDone
+      const allLecProbsSolved = lecs.length > 0 && lecs.every(l => l.problems.every(p => p.solved))
+      const allLecsDone = lecs.length > 0 && lecs.every(l => l.status === 'Completed')
+      const unlocked = allLecProbsSolved && allLecsDone // CF problems not required to unlock Master Key
       const mp = await db.collection('master_problems').find({}).sort({ order: 1 }).toArray()
       const solved = mp.filter(p => p.solved).length
       // progress for the lock
@@ -232,7 +282,7 @@ async function handleRoute(request, { params }) {
       if (!existing) return cors(NextResponse.json({ error: 'not found' }, { status: 404 }))
       const upd = { $set: {} }
       for (const k of ['solved', 'bookmarked', 'notes', 'timeTaken']) if (k in b) upd.$set[k] = b[k]
-      if ('solved' in b && b.solved && !existing.solved) { upd.$set.solvedAt = new Date(); await logActivity(db, { problemsDelta: 1, studyMinutes: b.timeTaken || 0 }) }
+      if ('solved' in b && b.solved && !existing.solved) { upd.$set.solvedAt = new Date(); await logActivity(db, userId, { problemsDelta: 1, studyMinutes: b.timeTaken || 0 }) }
       await db.collection('master_problems').updateOne({ id }, upd)
       const u = await db.collection('master_problems').findOne({ id })
       return cors(NextResponse.json({ ...u, _id: undefined }))
@@ -248,11 +298,11 @@ async function handleRoute(request, { params }) {
       for (const k of ['solved', 'bookmarked', 'notes', 'tags', 'timeTaken', 'solvedAlone', 'hintUsed', 'editorialNeeded']) if (k in body) update.$set[k] = body[k]
       if ('solved' in body && body.solved && !existing.solved) {
         update.$set.solvedAt = new Date()
-        await logActivity(db, { problemsDelta: 1, studyMinutes: body.timeTaken || 0 })
-        const revs = [1, 3, 7, 15].map(d => { const due = new Date(); due.setDate(due.getDate() + d); return { id: uuidv4(), userId: USER_ID, problemId: id, topicSlug: existing.topicSlug, intervalDays: d, dueDate: due, status: 'pending', createdAt: new Date() } })
+        await logActivity(db, userId, { problemsDelta: 1, studyMinutes: body.timeTaken || 0 })
+        const revs = [1, 3, 7, 15].map(d => { const due = new Date(); due.setDate(due.getDate() + d); return { id: uuidv4(), userId: userId, problemId: id, topicSlug: existing.topicSlug, intervalDays: d, dueDate: due, status: 'pending', createdAt: new Date() } })
         await db.collection('revisions').insertMany(revs)
       } else if ('timeTaken' in body && body.timeTaken && !body.solved) {
-        await logActivity(db, { studyMinutes: body.timeTaken })
+        await logActivity(db, userId, { studyMinutes: body.timeTaken })
       }
       await db.collection('problems').updateOne({ id }, update)
       const updated = await db.collection('problems').findOne({ id })
@@ -263,11 +313,11 @@ async function handleRoute(request, { params }) {
     const lm = route.match(/^\/lectures\/([^/]+)$/)
     if (lm && method === 'PUT') {
       const slug = lm[1]; const body = await request.json()
-      const before = await db.collection('lectures').findOne({ topicSlug: slug, userId: USER_ID })
-      await db.collection('lectures').updateOne({ topicSlug: slug, userId: USER_ID }, { $set: { ...body, updatedAt: new Date() }, $setOnInsert: { topicSlug: slug, userId: USER_ID, createdAt: new Date() } }, { upsert: true })
-      if (before?.status !== 'Completed' && body.status === 'Completed') await logActivity(db, { lecturesDelta: 1, studyMinutes: body.watchMinutes || 0 })
-      else if ((body.watchMinutes || 0) > (before?.watchMinutes || 0)) await logActivity(db, { studyMinutes: (body.watchMinutes || 0) - (before?.watchMinutes || 0) })
-      const lecture = await db.collection('lectures').findOne({ topicSlug: slug, userId: USER_ID })
+      const before = await db.collection('lectures').findOne({ topicSlug: slug, userId: userId })
+      await db.collection('lectures').updateOne({ topicSlug: slug, userId: userId }, { $set: { ...body, updatedAt: new Date() }, $setOnInsert: { topicSlug: slug, userId: userId, createdAt: new Date() } }, { upsert: true })
+      if (before?.status !== 'Completed' && body.status === 'Completed') await logActivity(db, userId, { lecturesDelta: 1, studyMinutes: body.watchMinutes || 0 })
+      else if ((body.watchMinutes || 0) > (before?.watchMinutes || 0)) await logActivity(db, userId, { studyMinutes: (body.watchMinutes || 0) - (before?.watchMinutes || 0) })
+      const lecture = await db.collection('lectures').findOne({ topicSlug: slug, userId: userId })
       const { _id, ...rest } = lecture; return cors(NextResponse.json(rest))
     }
 
@@ -282,22 +332,22 @@ async function handleRoute(request, { params }) {
       const total = problems.length + lecProbTotal + mps.length
       const solved = problems.filter(p => p.solved).length + lecProbDone + mpDone
       const topics = await db.collection('topics').find({}).sort({ order: 1 }).toArray()
-      const acts = await db.collection('activity').find({ userId: USER_ID }).toArray()
+      const acts = await db.collection('activity').find({ userId: userId }).toArray()
       const today = acts.find(a => a.date === todayKey()) || {}
-      const streaks = await computeStreaks(db)
-      const profile = await db.collection('profile').findOne({ userId: USER_ID }) || { name: 'Fajan' }
+      const streaks = await computeStreaks(db, userId)
+      const profile = await db.collection('profile').findOne({ userId: userId }) || { name: 'Fajan' }
       // backend stats
-      const bLectures = await db.collection('backend_lectures').find({ userId: USER_ID }).toArray()
+      const bLectures = await db.collection('backend_lectures').find({ userId: userId }).toArray()
       const bLecturesDone = bLectures.filter(l => l.status === 'Completed').length
       const backendPct = bLectures.length ? Math.round((bLecturesDone / bLectures.length) * 100) : 0
       const last7 = []
       for (let i = 6; i >= 0; i--) { const d = new Date(); d.setDate(d.getDate() - i); const k = dayKey(d); const a = acts.find(x => x.date === k) || {}; last7.push({ date: k, minutes: a.studyMinutes || 0, problems: a.problemsSolved || 0, backend: a.backendMinutes || 0, day: d.toLocaleDateString('en', { weekday: 'short' }) }) }
       const heatmap = []
       for (let i = 104; i >= 0; i--) { const d = new Date(); d.setDate(d.getDate() - i); const k = dayKey(d); const a = acts.find(x => x.date === k); heatmap.push({ date: k, count: a ? (a.problemsSolved || 0) + Math.floor((a.studyMinutes || 0) / 30) + Math.floor((a.backendMinutes || 0) / 30) : 0 }) }
-      const allRev = await db.collection('revisions').find({ userId: USER_ID, status: 'pending' }).toArray()
+      const allRev = await db.collection('revisions').find({ userId: userId, status: 'pending' }).toArray()
       const now = new Date()
       const mastery = topics.map(t => { const tp = problems.filter(p => p.topicSlug === t.slug); const s = tp.filter(p => p.solved).length; return { slug: t.slug, name: t.name, color: t.color, pct: tp.length ? Math.round((s / tp.length) * 100) : 0, solved: s, total: tp.length } })
-      const contests = await db.collection('contests').find({ userId: USER_ID, date: { $gte: new Date() } }).sort({ date: 1 }).limit(1).toArray()
+      const contests = await db.collection('contests').find({ userId: userId, date: { $gte: new Date() } }).sort({ date: 1 }).limit(1).toArray()
       const nextContest = contests[0] ? { ...contests[0], _id: undefined } : null
       return cors(NextResponse.json({
         name: profile.name, quote: dailyQuote(),
@@ -314,7 +364,7 @@ async function handleRoute(request, { params }) {
 
     // Revisions
     if (route === '/revisions' && method === 'GET') {
-      const revs = await db.collection('revisions').find({ userId: USER_ID, status: 'pending' }).sort({ dueDate: 1 }).toArray()
+      const revs = await db.collection('revisions').find({ userId: userId, status: 'pending' }).sort({ dueDate: 1 }).toArray()
       const ids = revs.map(r => r.problemId)
       const problems = await db.collection('problems').find({ id: { $in: ids } }).toArray()
       const pmap = Object.fromEntries(problems.map(p => [p.id, p]))
@@ -326,18 +376,18 @@ async function handleRoute(request, { params }) {
       await db.collection('revisions').updateOne({ id }, { $set: { status: 'completed', completedAt: new Date() } })
       const rev = await db.collection('revisions').findOne({ id })
       if (rev) await db.collection('problems').updateOne({ id: rev.problemId }, { $inc: { revisionCount: 1 } })
-      await logActivity(db, { studyMinutes: 10 })
+      await logActivity(db, userId, { studyMinutes: 10 })
       return cors(NextResponse.json({ ok: true }))
     }
 
     // Notes / Mistakes Journal
     if (route === '/notes' && method === 'GET') {
-      const notes = await db.collection('notes').find({ userId: USER_ID }).sort({ createdAt: -1 }).toArray()
+      const notes = await db.collection('notes').find({ userId: userId }).sort({ createdAt: -1 }).toArray()
       return cors(NextResponse.json(notes.map(({ _id, ...n }) => n)))
     }
     if (route === '/notes' && method === 'POST') {
       const body = await request.json()
-      const note = { id: uuidv4(), userId: USER_ID, title: body.title || 'Untitled', content: body.content || '', type: body.type || 'note', topicSlug: body.topicSlug || '', tags: body.tags || [], createdAt: new Date(), updatedAt: new Date() }
+      const note = { id: uuidv4(), userId: userId, title: body.title || 'Untitled', content: body.content || '', type: body.type || 'note', topicSlug: body.topicSlug || '', tags: body.tags || [], createdAt: new Date(), updatedAt: new Date() }
       await db.collection('notes').insertOne(note)
       return cors(NextResponse.json({ ...note, _id: undefined }))
     }
@@ -354,12 +404,25 @@ async function handleRoute(request, { params }) {
 
     // Contests
     if (route === '/contests' && method === 'GET') {
-      const list = await db.collection('contests').find({ userId: USER_ID }).sort({ date: 1 }).toArray()
+      let list = await db.collection('contests').find({ userId: userId }).sort({ date: 1 }).toArray()
+      if (list.length === 0) {
+        const clist = []
+        const base = new Date()
+        const dayOfWeek = base.getDay()
+        const daysToSat = (6 - dayOfWeek + 7) % 7 || 7
+        let abcNum = 410
+        for (let i = 0; i < 6; i++) {
+          const d = new Date(base); d.setDate(base.getDate() + daysToSat + i * 7); d.setHours(17, 30, 0, 0)
+          clist.push({ id: uuidv4(), userId: userId, name: `AtCoder Beginner Contest ${abcNum + i}`, shortName: `ABC ${abcNum + i}`, date: d, url: `https://atcoder.jp/contests/abc${abcNum + i}`, participated: false, rank: null, solvedCount: 0, totalProblems: 7, penalty: 0, notes: '', upsolved: 0, createdAt: new Date() })
+        }
+        await db.collection('contests').insertMany(clist)
+        list = clist
+      }
       return cors(NextResponse.json(list.map(({ _id, ...c }) => c)))
     }
     if (route === '/contests' && method === 'POST') {
       const b = await request.json()
-      const c = { id: uuidv4(), userId: USER_ID, name: b.name, shortName: b.shortName || b.name, date: new Date(b.date), url: b.url || '', participated: false, rank: null, solvedCount: 0, totalProblems: b.totalProblems || 7, penalty: 0, notes: '', upsolved: 0, createdAt: new Date() }
+      const c = { id: uuidv4(), userId: userId, name: b.name, shortName: b.shortName || b.name, date: new Date(b.date), url: b.url || '', participated: false, rank: null, solvedCount: 0, totalProblems: b.totalProblems || 7, penalty: 0, notes: '', upsolved: 0, createdAt: new Date() }
       await db.collection('contests').insertOne(c)
       return cors(NextResponse.json({ ...c, _id: undefined }))
     }
@@ -375,10 +438,10 @@ async function handleRoute(request, { params }) {
 
     // Backend Tracker
     if (route === '/backend' && method === 'GET') {
-      const lectures = await db.collection('backend_lectures').find({ userId: USER_ID }).sort({ order: 1, createdAt: 1 }).toArray()
-      const projects = await db.collection('backend_projects').find({ userId: USER_ID }).sort({ createdAt: -1 }).toArray()
-      const apis = await db.collection('backend_apis').find({ userId: USER_ID }).sort({ createdAt: -1 }).toArray()
-      const acts = await db.collection('activity').find({ userId: USER_ID }).toArray()
+      const lectures = await db.collection('backend_lectures').find({ userId: userId }).sort({ order: 1, createdAt: 1 }).toArray()
+      const projects = await db.collection('backend_projects').find({ userId: userId }).sort({ createdAt: -1 }).toArray()
+      const apis = await db.collection('backend_apis').find({ userId: userId }).sort({ createdAt: -1 }).toArray()
+      const acts = await db.collection('activity').find({ userId: userId }).toArray()
       const today = acts.find(a => a.date === todayKey()) || {}
       const last7 = []
       for (let i = 6; i >= 0; i--) { const d = new Date(); d.setDate(d.getDate() - i); const k = dayKey(d); const a = acts.find(x => x.date === k) || {}; last7.push({ date: k, minutes: a.backendMinutes || 0, day: d.toLocaleDateString('en', { weekday: 'short' }) }) }
@@ -391,12 +454,12 @@ async function handleRoute(request, { params }) {
     }
     if (route === '/backend/study' && method === 'POST') {
       const b = await request.json()
-      await logActivity(db, { backendMinutes: b.minutes || 0 })
+      await logActivity(db, userId, { backendMinutes: b.minutes || 0 })
       return cors(NextResponse.json({ ok: true }))
     }
     if (route === '/backend/lectures' && method === 'POST') {
       const b = await request.json()
-      const l = { id: uuidv4(), userId: USER_ID, title: b.title || 'Untitled', status: b.status || 'Not Started', duration: b.duration || 0, watchMinutes: 0, notes: b.notes || '', topic: b.topic || '', url: b.url || '', createdAt: new Date() }
+      const l = { id: uuidv4(), userId: userId, title: b.title || 'Untitled', status: b.status || 'Not Started', duration: b.duration || 0, watchMinutes: 0, notes: b.notes || '', topic: b.topic || '', url: b.url || '', createdAt: new Date() }
       await db.collection('backend_lectures').insertOne(l)
       return cors(NextResponse.json({ ...l, _id: undefined }))
     }
@@ -405,15 +468,15 @@ async function handleRoute(request, { params }) {
       const b = await request.json()
       const before = await db.collection('backend_lectures').findOne({ id: blm[1] })
       await db.collection('backend_lectures').updateOne({ id: blm[1] }, { $set: { ...b, updatedAt: new Date() } })
-      if (before?.status !== 'Completed' && b.status === 'Completed') await logActivity(db, { backendLecturesDelta: 1, backendMinutes: b.watchMinutes || before?.duration || 0 })
-      else if ((b.watchMinutes || 0) > (before?.watchMinutes || 0)) await logActivity(db, { backendMinutes: (b.watchMinutes || 0) - (before?.watchMinutes || 0) })
+      if (before?.status !== 'Completed' && b.status === 'Completed') await logActivity(db, userId, { backendLecturesDelta: 1, backendMinutes: b.watchMinutes || before?.duration || 0 })
+      else if ((b.watchMinutes || 0) > (before?.watchMinutes || 0)) await logActivity(db, userId, { backendMinutes: (b.watchMinutes || 0) - (before?.watchMinutes || 0) })
       const l = await db.collection('backend_lectures').findOne({ id: blm[1] })
       return cors(NextResponse.json({ ...l, _id: undefined }))
     }
     if (blm && method === 'DELETE') { await db.collection('backend_lectures').deleteOne({ id: blm[1] }); return cors(NextResponse.json({ ok: true })) }
     if (route === '/backend/projects' && method === 'POST') {
       const b = await request.json()
-      const p = { id: uuidv4(), userId: USER_ID, name: b.name, description: b.description || '', status: b.status || 'Planning', url: b.url || '', repoUrl: b.repoUrl || '', deployed: !!b.deployed, createdAt: new Date() }
+      const p = { id: uuidv4(), userId: userId, name: b.name, description: b.description || '', status: b.status || 'Planning', url: b.url || '', repoUrl: b.repoUrl || '', deployed: !!b.deployed, createdAt: new Date() }
       await db.collection('backend_projects').insertOne(p)
       return cors(NextResponse.json({ ...p, _id: undefined }))
     }
@@ -422,7 +485,7 @@ async function handleRoute(request, { params }) {
     if (bpm && method === 'DELETE') { await db.collection('backend_projects').deleteOne({ id: bpm[1] }); return cors(NextResponse.json({ ok: true })) }
     if (route === '/backend/apis' && method === 'POST') {
       const b = await request.json()
-      const a = { id: uuidv4(), userId: USER_ID, name: b.name, method: b.method || 'GET', path: b.path || '/', description: b.description || '', projectId: b.projectId || '', createdAt: new Date() }
+      const a = { id: uuidv4(), userId: userId, name: b.name, method: b.method || 'GET', path: b.path || '/', description: b.description || '', projectId: b.projectId || '', createdAt: new Date() }
       await db.collection('backend_apis').insertOne(a)
       return cors(NextResponse.json({ ...a, _id: undefined }))
     }
@@ -433,9 +496,9 @@ async function handleRoute(request, { params }) {
     if (route === '/analytics' && method === 'GET') {
       const problems = await db.collection('problems').find({}).toArray()
       const topics = await db.collection('topics').find({}).sort({ order: 1 }).toArray()
-      const acts = await db.collection('activity').find({ userId: USER_ID }).sort({ date: 1 }).toArray()
-      const contests = await db.collection('contests').find({ userId: USER_ID, participated: true }).sort({ date: 1 }).toArray()
-      const revsAll = await db.collection('revisions').find({ userId: USER_ID }).toArray()
+      const acts = await db.collection('activity').find({ userId: userId }).sort({ date: 1 }).toArray()
+      const contests = await db.collection('contests').find({ userId: userId, participated: true }).sort({ date: 1 }).toArray()
+      const revsAll = await db.collection('revisions').find({ userId: userId }).toArray()
       const revsDone = revsAll.filter(r => r.status === 'completed').length
       const solvedProblems = problems.filter(p => p.solved)
       const avgSolveTime = solvedProblems.length ? Math.round(solvedProblems.reduce((s, p) => s + (p.timeTaken || 0), 0) / solvedProblems.length) : 0
@@ -460,7 +523,7 @@ async function handleRoute(request, { params }) {
     }
 
     // Achievements
-    if (route === '/achievements' && method === 'GET') return cors(NextResponse.json(await computeAchievements(db)))
+    if (route === '/achievements' && method === 'GET') return cors(NextResponse.json(await computeAchievements(db, userId)))
 
     return cors(NextResponse.json({ error: `Route ${route} not found` }, { status: 404 }))
   } catch (error) {
